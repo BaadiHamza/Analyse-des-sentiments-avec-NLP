@@ -309,7 +309,7 @@ def class_index(classes, positive: bool) -> int:
 
 
 def score_review(model, text: str) -> tuple[int, float, str]:
-    """Retourne la classe, un score indicatif positif et sa nature."""
+    """Retourne la classe prédite, son score orienté et la nature du score."""
     classes = list(getattr(model, "classes_", [0, 1]))
     positive_index = class_index(classes, positive=True)
     prediction = model.predict([text])[0]
@@ -331,7 +331,8 @@ def score_review(model, text: str) -> tuple[int, float, str]:
         positive_score = 1.0 if is_positive else 0.0
         score_name = "Classe prédite (score non disponible)"
 
-    return int(is_positive), positive_score, score_name
+    predicted_score = positive_score if is_positive else 1.0 - positive_score
+    return int(is_positive), predicted_score, score_name
 
 
 def normalize_sentiment(value) -> int:
@@ -941,7 +942,8 @@ with tab_predict:
                                 "Le modèle IMDb fourni est prévu pour l’anglais. La prédiction d’un avis dans une autre langue peut être peu fiable."
                             )
                 predicted, score, score_name = score_review(model, cleaned)
-                confidence = max(score, 1 - score)
+                confidence = score
+                sentiment_direction = "positif" if predicted else "négatif"
                 result_col, detail_col = st.columns([1, 1.5])
                 with result_col:
                     with st.container(border=True):
@@ -950,7 +952,7 @@ with tab_predict:
                         if "Probabilité" in score_name:
                             st.metric("Confiance estimée", f"{confidence:.0%}")
                         elif "non calibré" in score_name:
-                            st.metric("Indice orienté positif", f"{score:.0%}")
+                            st.metric(f"Indice orienté {sentiment_direction}", f"{score:.0%}")
                         else:
                             st.metric("Score", "Non disponible")
                         st.caption(score_name)
@@ -958,12 +960,11 @@ with tab_predict:
                     with st.container(border=True):
                         st.subheader("Lecture du résultat")
                         if "Probabilité" in score_name or "non calibré" in score_name:
-                            st.write(
-                                (f"Probabilité orientée positif : **{score:.0%}**" if "Probabilité" in score_name
-                                 else f"Indice orienté positif : **{score:.0%}** (échelle indicative, non calibrée)")
-                            )
+                            score_label = "Probabilité" if "Probabilité" in score_name else "Indice"
+                            score_note = "" if "Probabilité" in score_name else " (échelle indicative, non calibrée)"
+                            st.write(f"{score_label} orientée {sentiment_direction} : **{score:.0%}**{score_note}")
                             st.progress(float(np.clip(score, 0, 1)))
-                            if 0.40 <= score <= 0.60:
+                            if 0.40 <= confidence <= 0.60:
                                 st.warning(
                                     "Le score est proche du seuil de décision. L’avis peut être ambigu ; "
                                     "relisez-le avant de tirer une conclusion."
