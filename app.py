@@ -6,6 +6,7 @@ import json
 import hashlib
 import html
 import re
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 
@@ -31,6 +32,14 @@ try:
 except ImportError:
     LangDetectException = Exception
     detect_langs = None
+
+try:
+    import torch
+    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+except ImportError:
+    torch = None
+    AutoModelForSeq2SeqLM = None
+    AutoTokenizer = None
 
 
 ROOT = Path(__file__).resolve().parent
@@ -226,34 +235,98 @@ st.markdown(
 
 
 def clean_text(text: str) -> str:
-    """Nettoyage léger qui conserve notamment les mots de négation."""
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"https?://\S+", " ", text)
-    text = re.sub(r"[^a-zA-Zàâäéèêëîïôùûüçæœ'’\- ]", " ", text)
+    """Reproduit le nettoyage IMDB du notebook en conservant Unicode et négations."""
+    text = unicodedata.normalize("NFC", str(text))
+    text = html.unescape(text)
+    text = re.sub(r"<.*?>", " ", text)
+    # Python's Unicode-aware \w conserve lettres accentuées et alphabet arabe.
+    text = re.sub(r"[^\w\s'\u064b-\u065f\u0670\u06d6-\u06ed]", " ", text, flags=re.UNICODE)
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
 LANGUAGE_NAMES = {
-    "ar": "arabe", "de": "allemand", "en": "anglais", "es": "espagnol",
-    "fr": "français", "it": "italien", "nl": "néerlandais", "pt": "portugais",
-    "ru": "russe", "zh-cn": "chinois",
+    "ar": "arabe", "en": "anglais", "fr": "français",
+}
+
+TRANSLATION_MODELS = {
+    "fr": "Helsinki-NLP/opus-mt-fr-en",
+    "ar": "Helsinki-NLP/opus-mt-ar-en",
 }
 
 
 def detect_review_language(text: str) -> tuple[str, float] | None:
-    """Détecte la langue probable; les textes courts ou ambigus restent indéterminés."""
-    if detect_langs is None or len(text.strip()) < 20:
+    """Détecte les trois langues prises en charge, y compris les avis courts en arabe."""
+    text = unicodedata.normalize("NFC", str(text)).strip()
+    if not text:
         return None
+    if re.search(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]", text):
+        return "arabe", 1.0
+    if detect_langs is not None:
+        try:
+            guesses = detect_langs(text)
+        except LangDetectException:
+            guesses = []
+        if guesses:
+            best = guesses[0]
+            if best.prob >= 0.50 and best.lang in LANGUAGE_NAMES:
+                return LANGUAGE_NAMES[best.lang], float(best.prob)
+
+    # Secours léger pour les environnements où langdetect n'est pas encore installé.
+    words = set(re.findall(r"\w+", text.lower(), flags=re.UNICODE))
+    french = {"ce", "cet", "cette", "est", "suis", "très", "et", "je", "un", "une", "le", "la", "les", "des", "pas", "mauvais", "excellent", "satisfait", "ennuyeux", "produit", "film"}
+    english = {"this", "that", "the", "is", "are", "am", "i", "very", "and", "a", "an", "not", "bad", "good", "movie", "product", "excellent", "terrible", "amazing", "disappointing"}
+    fr_score, en_score = len(words & french), len(words & english)
+    if fr_score >= 2 and fr_score > en_score:
+        return "français", min(0.95, 0.55 + fr_score * 0.05)
+    if en_score >= 2 and en_score > fr_score:
+        return "anglais", min(0.95, 0.55 + en_score * 0.05)
+    return None
+
+
+@st.cache_resource
+def load_translation_model(language_code: str):
+    """Charge en mémoire le modèle MarianMT de traduction indiqué dans le notebook."""
+    if torch is None or AutoTokenizer is None or AutoModelForSeq2SeqLM is None:
+        raise RuntimeError(
+            "La traduction locale nécessite torch, transformers et sentencepiece. "
+            "Installez les dépendances listées dans requirements.txt."
+        )
+    model_name = TRANSLATION_MODELS[language_code]
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    translator = AutoModelForSeq2SeqLM.from_pretrained(model_name)
+    translator.eval()
+    return tokenizer, translator
+
+
+def translate_to_english(text: str, language_code: str) -> str:
+    """Traduit le français ou l'arabe localement et refuse une sortie vide."""
+    if language_code == "en":
+        return text.strip()
     try:
-        guesses = detect_langs(text)
-    except LangDetectException:
-        return None
-    if not guesses:
-        return None
-    best = guesses[0]
-    if best.prob < 0.65:
-        return None
-    return LANGUAGE_NAMES.get(best.lang, best.lang), float(best.prob)
+        tokenizer, translator = load_translation_model(language_code)
+        inputs = tokenizer(text.strip(), return_tensors="pt", truncation=True, max_length=512)
+        with torch.inference_mode():
+            generated = translator.generate(**inputs, max_new_tokens=512, num_beams=4)
+        translated = tokenizer.decode(generated[0], skip_special_tokens=True).strip()
+    except Exception as exc:
+        raise RuntimeError(f"La traduction vers l’anglais a échoué : {exc}") from exc
+    if not translated or not re.search(r"[A-Za-z]", translated):
+        raise RuntimeError("La traduction n’a pas produit de texte anglais exploitable.")
+    return translated
+
+
+def prepare_review_for_model(text: str) -> tuple[str, str, str, float]:
+    """Retourne langue, nom, anglais et texte préparé selon le notebook IMDB."""
+    detected = detect_review_language(text)
+    if detected is None:
+        raise ValueError("Langue non reconnue. Saisissez un commentaire en français, en arabe ou en anglais.")
+    language_name, language_score = detected
+    language_code = next(code for code, name in LANGUAGE_NAMES.items() if name == language_name)
+    english_text = translate_to_english(text, language_code)
+    cleaned = clean_text(english_text)
+    if not cleaned:
+        raise ValueError("Le texte ne contient aucun mot exploitable après nettoyage.")
+    return language_code, language_name, english_text, language_score
 
 
 def load_next_review_example(sentiment: str) -> None:
@@ -355,12 +428,15 @@ def evaluate_labeled_reviews(model, dataframe: pd.DataFrame, text_column: str, l
     if rows.empty:
         raise ValueError("Le fichier ne contient aucun avis étiqueté exploitable.")
 
-    y_true = [normalize_sentiment(value) for value in rows[label_column]]
-    cleaned = [clean_text(value) for value in rows[text_column]]
-    usable = [(text, label, raw) for text, label, raw in zip(cleaned, y_true, rows[text_column]) if text]
-    if not usable:
-        raise ValueError("Les avis ne contiennent aucun texte exploitable après nettoyage.")
-    cleaned, y_true, raw_texts = map(list, zip(*usable))
+    y_true, cleaned, raw_texts = [], [], []
+    for raw_text, label in zip(rows[text_column], rows[label_column]):
+        try:
+            _, _, english_text, _ = prepare_review_for_model(raw_text)
+        except (ValueError, RuntimeError) as exc:
+            raise ValueError(f"Avis non traité ({raw_text[:80]!r}) : {exc}") from exc
+        y_true.append(normalize_sentiment(label))
+        cleaned.append(clean_text(english_text))
+        raw_texts.append(raw_text)
 
     raw_predictions = model.predict(cleaned)
     y_pred = [normalize_sentiment(value) for value in raw_predictions]
@@ -395,23 +471,39 @@ def analyze_review_batch(model, dataframe: pd.DataFrame, text_column: str) -> pd
     result = dataframe.copy()
     result[text_column] = result[text_column].fillna("").astype(str).str.strip()
     valid = result[text_column].ne("")
-    cleaned = result.loc[valid, text_column].map(clean_text)
-    valid &= cleaned.ne("")
-    if not valid.any():
+    prepared_rows = []
+    for index in result.index[valid]:
+        try:
+            language_code, language_name, english_text, _ = prepare_review_for_model(result.at[index, text_column])
+            prepared_rows.append((index, language_code, language_name, english_text, clean_text(english_text)))
+        except (ValueError, RuntimeError) as exc:
+            prepared_rows.append((index, "", "", "", ""))
+            result.at[index, "Erreur d'analyse"] = str(exc)
+    usable = [row for row in prepared_rows if row[4]]
+    if not usable:
         raise ValueError("Aucun avis exploitable n’a été trouvé dans la colonne choisie.")
 
-    predictions = model.predict(cleaned.loc[valid].tolist())
+    predictions = model.predict([row[4] for row in usable])
     result["Sentiment prédit"] = ""
-    result.loc[valid, "Sentiment prédit"] = [str(value) for value in predictions]
+    result["Langue détectée"] = ""
+    result["Traduction anglaise"] = ""
+    for row, prediction in zip(usable, predictions):
+        index, language_code, language_name, english_text, _ = row
+        result.at[index, "Sentiment prédit"] = str(prediction)
+        result.at[index, "Langue détectée"] = language_name
+        if language_code != "en":
+            result.at[index, "Traduction anglaise"] = english_text
 
     if hasattr(model, "predict_proba"):
-        probabilities = np.asarray(model.predict_proba(cleaned.loc[valid].tolist()))
+        probabilities = np.asarray(model.predict_proba([row[4] for row in usable]))
         result["Confiance (probabilité)"] = np.nan
-        result.loc[valid, "Confiance (probabilité)"] = probabilities.max(axis=1)
+        for row, probability in zip(usable, probabilities.max(axis=1)):
+            result.at[row[0], "Confiance (probabilité)"] = probability
     elif hasattr(model, "decision_function"):
-        margins = np.asarray(model.decision_function(cleaned.loc[valid].tolist())).reshape(-1)
+        margins = np.asarray(model.decision_function([row[4] for row in usable])).reshape(-1)
         result["Marge de décision (non calibrée)"] = np.nan
-        result.loc[valid, "Marge de décision (non calibrée)"] = margins
+        for row, margin in zip(usable, margins):
+            result.at[row[0], "Marge de décision (non calibrée)"] = margin
 
     return result
 
@@ -784,7 +876,7 @@ def show_method() -> None:
             st.subheader("Cadre du projet")
             st.markdown(
                 "- **Texte :** critiques de films.\n"
-                "- **Langue :** anglais, d’après le modèle IMDb fourni.\n"
+                "- **Langue du modèle :** anglais ; les commentaires français et arabes sont traduits avant prédiction.\n"
                 "- **Classes :** négatif et positif.\n"
                 "- **Usage :** démonstration et exploration de la polarité d’avis."
             )
@@ -802,7 +894,8 @@ def show_method() -> None:
         with st.container(border=True):
             st.subheader("Comment lire la prédiction")
             st.markdown(
-                "Le texte est nettoyé légèrement, puis transformé par le vectoriseur TF-IDF du pipeline. "
+                "Les avis français ou arabes sont traduits en anglais, puis préparés selon le notebook et "
+                "transformés par le vectoriseur TF-IDF du pipeline sauvegardé. "
                 "Le classifieur attribue une classe. Pour LinearSVC, le score affiché est indicatif et "
                 "n’est pas une probabilité calibrée."
             )
@@ -813,7 +906,8 @@ def show_method() -> None:
                 "- Comprendre sûrement l’ironie ou le sarcasme.\n"
                 "- Interpréter toutes les négations éloignées ou complexes.\n"
                 "- Reconnaître les fautes et les mots absents de son vocabulaire.\n"
-                "- Transférer ses apprentissages à une langue ou un domaine différent.\n"
+                "- Éviter les pertes de nuance dues à la traduction des avis français ou arabes.\n"
+                "- Transférer ses apprentissages au-delà des critiques de films IMDB.\n"
                 "- Exprimer une classe neutre : un avis mixte est forcé dans une des deux classes."
             )
     st.info(
@@ -887,8 +981,8 @@ with tab_predict:
             "Avis à analyser",
             key="review_text",
             height=150,
-            placeholder="Collez ici un avis de film en anglais…",
-            help="Le modèle disponible est destiné à des avis de films en anglais.",
+            placeholder="Écrivez un commentaire en français, en arabe ou en anglais…",
+            help="La langue est détectée automatiquement ; le français et l’arabe sont traduits en anglais pour le modèle IMDB.",
         )
         submitted = st.form_submit_button(
             "Analyser l’avis",
@@ -924,23 +1018,27 @@ with tab_predict:
         elif model is None:
             st.error("L’analyse est indisponible : aucun modèle n’a pu être chargé.")
         else:
-            cleaned = clean_text(review)
-            if not cleaned:
-                st.warning("Le texte ne contient aucun mot exploitable après nettoyage.")
+            language = detect_review_language(review)
+            if language is None:
+                st.error("Langue non reconnue. Saisissez un commentaire en français, en arabe ou en anglais.")
             else:
-                if detect_langs is None:
-                    st.info("Détection de langue indisponible. Installez les dépendances du projet avec `pip install -r requirements.txt`.")
-                else:
-                    language = detect_review_language(review)
-                    if language is None:
-                        st.info("Langue indéterminée : ajoutez une phrase plus longue pour améliorer la détection.")
-                    else:
-                        language_name, language_score = language
-                        st.caption(f"Langue probable : **{language_name}** · estimation {language_score:.0%}")
-                        if language_name != "anglais":
-                            st.warning(
-                                "Le modèle IMDb fourni est prévu pour l’anglais. La prédiction d’un avis dans une autre langue peut être peu fiable."
-                            )
+                language_name, language_score = language
+                language_code = next(code for code, name in LANGUAGE_NAMES.items() if name == language_name)
+                st.caption(f"Langue détectée : **{language_name}** · estimation {language_score:.0%}")
+                st.markdown("**Commentaire original**")
+                st.write(review)
+                try:
+                    english_text = translate_to_english(review, language_code)
+                    cleaned = clean_text(english_text)
+                    if not cleaned:
+                        raise ValueError("Le texte ne contient aucun mot exploitable après nettoyage.")
+                except (RuntimeError, ValueError) as exc:
+                    st.error(str(exc))
+                    st.stop()
+
+                if language_code != "en":
+                    st.markdown("**Traduction anglaise**")
+                    st.write(english_text)
                 predicted, score, score_name = score_review(model, cleaned)
                 confidence = score
                 sentiment_direction = "positif" if predicted else "négatif"
@@ -974,7 +1072,7 @@ with tab_predict:
                         else:
                             st.info("Le modèle ne fournit pas de score permettant d’estimer l’ambiguïté.")
 
-                with st.expander("Voir le texte après nettoyage"):
+                with st.expander("Voir le texte anglais après nettoyage"):
                     st.code(cleaned, language="text")
 
                 # Explication locale disponible pour les pipelines linéaires sauvegardés.
@@ -1020,7 +1118,7 @@ with tab_predict:
                 except (AttributeError, StopIteration, KeyError, ValueError, IndexError):
                     st.caption("L’explication par termes n’est pas disponible pour ce modèle.")
 
-    st.caption("Le modèle fourni est prévu pour l’anglais ; les exemples en français ne sont pas adaptés à son apprentissage.")
+    st.caption("Les avis français et arabes sont traduits localement vers l’anglais avant leur analyse par le pipeline IMDB.")
 
 with tab_eval:
     show_evaluation(load_metrics(), model=model, model_name=active_model_name)
