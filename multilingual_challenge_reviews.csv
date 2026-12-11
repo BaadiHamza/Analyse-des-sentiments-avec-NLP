@@ -1,0 +1,10 @@
+id,language,review,expected_sentiment,challenge
+1,fr,"Je pensais le retourner après le premier jour, mais les problèmes ont disparu après la mise à jour et il fonctionne maintenant très bien.",positive,contrast
+2,fr,"Je ne peux pas dire que ce produit soit mauvais à tous les niveaux, mais sa batterie tient si peu longtemps qu’il ne me sert presque à rien.",negative,negation
+3,fr,"Formidable : trois semaines d’attente pour recevoir un appareil qui ne s’allume même pas.",negative,sarcasm
+4,ar,"كنت متردداً في شرائه بسبب سعره، لكن جودته ممتازة ويعمل بشكل أفضل مما توقعت.",positive,contrast
+5,ar,"لا أستطيع القول إن كل شيء فيه سيئ، لكن البطارية تنفد بسرعة والخدمة لم تساعدني.",negative,negation
+6,ar,"خدمة رائعة فعلاً، انتظرت أسبوعين فقط ليصلني المنتج مكسوراً.",negative,sarcasm
+7,en,"I expected to regret buying it, but after a few days the setup was easy and it has worked perfectly.",positive,contrast
+8,en,"I wouldn’t say every part of this product is terrible, but the battery barely lasts an hour, which makes it nearly useless.",negative,negation
+9,en,"Fantastic service: they only ignored my messages for ten days before sending the wrong item.",negative,sarcasm
